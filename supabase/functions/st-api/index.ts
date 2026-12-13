@@ -135,18 +135,14 @@ function requireRole(ctx: any, roles: string | string[]) {
 
 // The completed counter and the 5.0 / 95 on a cleaner row are starting values that imported history never touched,
 // so every figure shown to people is counted from the cleanings and ratings themselves.
+// Completed count and client rating per cleaner, aggregated in the database: one small result
+// instead of reading every finished cleaning on each screen.
 async function cleanerFigures(cleanerId?: unknown) {
-  const [done, rated] = await Promise.all([
-    allRows(() => { const q = service.from('st_jobs').select('assigned_cleaner_id').eq('status', 'COMPLETED').not('assigned_cleaner_id', 'is', null).order('id'); return cleanerId === undefined ? q : q.eq('assigned_cleaner_id', cleanerId); }),
-    allRows(() => { const q = service.from('st_job_feedback').select('cleaner_id,rating').not('cleaner_id', 'is', null).order('id'); return cleanerId === undefined ? q : q.eq('cleaner_id', cleanerId); }),
-  ]);
-  const completed = new Map<string, number>();
-  for (const row of done) completed.set(String(row.assigned_cleaner_id), (completed.get(String(row.assigned_cleaner_id)) || 0) + 1);
-  const ratings = new Map<string, number[]>();
-  for (const row of rated) if (Number(row.rating) > 0) ratings.set(String(row.cleaner_id), [...(ratings.get(String(row.cleaner_id)) || []), Number(row.rating)]);
+  const rows = await result(service.rpc('st_cleaner_figures', { p_cleaner_id: cleanerId === undefined ? null : Number(cleanerId) })) as AnyRow[] || [];
+  const byId = new Map(rows.map((row) => [String(row.cleaner_id), row]));
   return (id: unknown) => {
-    const list = ratings.get(String(id)) || [];
-    return { completed: completed.get(String(id)) || 0, rating: list.length ? Math.round((list.reduce((sum, value) => sum + value, 0) / list.length) * 10) / 10 : null, ratedOf: list.length };
+    const row = byId.get(String(id));
+    return { completed: Number(row?.completed || 0), rating: row?.rating === null || row?.rating === undefined ? null : Number(row.rating), ratedOf: Number(row?.rated_of || 0) };
   };
 }
 
@@ -205,10 +201,15 @@ async function notify(userId: number, type: string, title: string, message: stri
   await result(service.from('st_notifications').insert({ user_id: userId, type, title, message }));
 }
 
+// Rows by id, in chunks: a single in() with thousands of ids overflows the request URL, and any
+// single request is cut at 1000 rows.
 async function fetchRows(table: string, ids: unknown[], columns = '*') {
   const values = unique(ids.filter((id) => id !== null && id !== undefined));
   if (!values.length) return [] as AnyRow[];
-  return result(service.from(table).select(columns).in('id', values)) as Promise<AnyRow[]>;
+  const chunks: unknown[][] = [];
+  for (let i = 0; i < values.length; i += 300) chunks.push(values.slice(i, i + 300));
+  const pages = await Promise.all(chunks.map((chunk) => result(service.from(table).select(columns).in('id', chunk)) as Promise<AnyRow[]>));
+  return pages.flat();
 }
 
 async function hydrateJobs(input: AnyRow[]) {
@@ -304,10 +305,12 @@ async function jobDetails(ctx: any, id: number) {
 
 async function activeCleaners(date: string) {
   const [cleaners, availability, users] = await Promise.all([
-    result(service.from('st_cleaners').select('*').eq('active', true)) as Promise<AnyRow[]>,
-    result(service.from('st_cleaner_availability').select('*').eq('service_date', date)) as Promise<AnyRow[]>,
-    result(service.from('st_users').select('*').eq('active', true)) as Promise<AnyRow[]>,
+    allRows(() => service.from('st_cleaners').select('*').eq('active', true).order('id')),
+    allRows(() => service.from('st_cleaner_availability').select('*').eq('service_date', date).order('id')),
+    Promise.resolve([] as AnyRow[]),
   ]);
+  // Only the users behind these cleaners, not every active user of the platform.
+  users.push(...(await fetchRows('st_users', cleaners.map((item) => item.user_id))).filter((item) => item.active));
   const availabilityByCleaner = new Map(availability.map((item) => [String(item.cleaner_id), item]));
   const userById = new Map(users.map((item) => [String(item.id), item]));
   return cleaners.filter((item) => userById.has(String(item.user_id))).map((item) => {
@@ -816,7 +819,7 @@ async function routeAdmin(ctx: any, route: string, method: string, query: AnyRow
             return { date, kpis, jobs, capacity: summary, sla: { projectedReadyPct: jobs.length ? Math.round(ready / jobs.length * 100) : 100, health: summary.health } };
         }
         if (route === 'admin/objects' && method === 'GET') {
-            const objects = await result(service.from('st_objects').select('*').order('approval_status').order('active', { ascending: false }).order('code')) as AnyRow[];
+            const objects = await allRows(() => service.from('st_objects').select('*').order('approval_status').order('active', { ascending: false }).order('code').order('id'));
             const clients = await fetchRows('st_client_accounts', objects.map((item) => item.client_id));
             const users = await fetchRows('st_users', clients.map((item) => item.user_id));
             const clientById = new Map(clients.map((item) => [String(item.id), item]));
@@ -901,7 +904,7 @@ async function routeAdmin(ctx: any, route: string, method: string, query: AnyRow
         if (route === 'admin/jobs/generate' && method === 'POST') {
             if (!/^\d{4}-\d{2}-\d{2}$/.test(String(body.serviceDate || '')))
                 throw new ApiError('serviceDate required');
-            const objects = body.objectIds?.length ? await fetchRows('st_objects', body.objectIds) : await result(service.from('st_objects').select('*').eq('active', true)) as AnyRow[];
+            const objects = body.objectIds?.length ? await fetchRows('st_objects', body.objectIds) : await allRows(() => service.from('st_objects').select('*').eq('active', true).order('id'));
             const created: number[] = [], skipped: number[] = [];
             for (const object of objects) {
                 try {
@@ -965,9 +968,9 @@ async function routeAdmin(ctx: any, route: string, method: string, query: AnyRow
         }
         if (route === 'admin/cleaners' && method === 'GET') {
             const rows = await activeCleaners(date);
-            const all = await result(service.from('st_cleaners').select('*').order('active', { ascending: false }).order('reliability_score', { ascending: false })) as AnyRow[];
+            const all = await allRows(() => service.from('st_cleaners').select('*').order('active', { ascending: false }).order('reliability_score', { ascending: false }).order('id'));
             const users = await fetchRows('st_users', all.map((item) => item.user_id));
-            const rawJobs = await result(service.from('st_jobs').select('*').eq('service_date', date)) as AnyRow[];
+            const rawJobs = await allRows(() => service.from('st_jobs').select('*').eq('service_date', date).order('id'));
             const figureOf = await cleanerFigures();
             const byId = new Map(rows.map((item) => [String(item.id), item]));
             const userById = new Map(users.map((item) => [String(item.id), item]));
@@ -1001,8 +1004,8 @@ async function routeAdmin(ctx: any, route: string, method: string, query: AnyRow
         if (route === 'admin/clients' && method === 'GET') {
             const month = today().slice(0, 7);
             const [clients, objects, jobs] = await Promise.all([
-                result(service.from('st_client_accounts').select('*').order('created_at', { ascending: false })) as Promise<AnyRow[]>,
-                result(service.from('st_objects').select('id,client_id,active,approval_status')) as Promise<AnyRow[]>,
+                allRows(() => service.from('st_client_accounts').select('*').order('created_at', { ascending: false }).order('id')),
+                allRows(() => service.from('st_objects').select('id,client_id,active,approval_status').order('id')),
                 allRows(() => service.from('st_jobs').select('client_id,service_date,status,client_price,extra_revenue').gte('service_date', `${month}-01`).lte('service_date', monthEnd(month)).order('id')),
             ]);
             const users = await fetchRows('st_users', clients.map((item) => item.user_id));
@@ -1116,7 +1119,7 @@ async function routeAdmin(ctx: any, route: string, method: string, query: AnyRow
                     : Promise.resolve([] as AnyRow[]),
                 allRows(() => service.from('st_issues').select('id').gte('created_at', `${from}T00:00:00`).lte('created_at', `${to}T23:59:59`).order('id')),
                 allRows(() => service.from('st_cleaners').select('id,user_id,active,transport').order('id')),
-                result(service.from('st_objects').select('id,code,name,duration_minutes').order('code')) as Promise<AnyRow[]>,
+                allRows(() => service.from('st_objects').select('id,code,name,duration_minutes').order('code').order('id')),
                 jobs.length
                     ? allRows(() => service.from('st_job_feedback').select('job_id,rating').gte('job_id', lowId).lte('job_id', highId).order('job_id')).then((rows) => rows.filter((row) => jobIds.has(String(row.job_id))))
                     : Promise.resolve([] as AnyRow[]),
