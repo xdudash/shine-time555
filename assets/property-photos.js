@@ -41,10 +41,14 @@
  gallery.append(figure);
  const load=async()=>{if(!alive())return;try{const p=await api(route(id,job)+'/'+photo.id);if(!alive())return;if(!validData(p.dataUrl))throw Error(label(6));const img=document.createElement('img');img.src=p.dataUrl;img.alt=photo.caption||label(0);button.replaceWith(img)}catch(e){if(alive()){button.textContent=label(5);button.title=e.message;button.onclick=()=>schedule(load)}}};schedule(load)}
  }catch(e){if(alive()){gallery.textContent=e.message+' ';const retry=document.createElement('button');retry.className='btn';retry.textContent=label(5);retry.onclick=refresh;gallery.append(retry)}}}
- if(form)form.onsubmit=async e=>{e.preventDefault();const file=form.photo.files[0],status=form.querySelector('[role=status]');if(!file||!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>5*1024*1024){status.textContent=label(6);return}
+ if(form)form.onsubmit=async e=>{e.preventDefault();const file=form.photo.files[0],status=form.querySelector('[role=status]');if(!file||!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>12*1024*1024){status.textContent=label(6);return}
  const controls=[...form.querySelectorAll('input,button')];controls.forEach(x=>x.disabled=true);status.textContent=label(3);
- try{const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(Error(label(6)));reader.readAsDataURL(file)});if(!alive())return;
- await api(route(id,job),{method:'POST',body:{caption:form.caption.value.trim(),mime:file.type,base64:data.split(',')[1]}});if(!alive())return;form.reset();status.textContent=label(7);await refresh();if(source?.isConnected){source.querySelector('img')?.remove();schedule(()=>cover(source))}
+ try{
+ // Reference photos are shrunk on the phone before upload (about 1600 px, JPEG): a 3 MB camera photo
+ // becomes ~300 KB, which keeps storage and traffic within the free plan.
+ const data=typeof window.shrinkPhoto==='function'?await window.shrinkPhoto(file,{max:1600,quality:.74}):await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(Error(label(6)));reader.readAsDataURL(file)});if(!alive())return;
+ const mime=data.startsWith('data:image/jpeg')?'image/jpeg':file.type;
+ await api(route(id,job),{method:'POST',body:{caption:form.caption.value.trim(),mime,base64:data.split(',')[1]}});if(!alive())return;form.reset();status.textContent=label(7);await refresh();if(source?.isConnected){source.querySelector('img')?.remove();schedule(()=>cover(source))}
  }catch(e){if(alive())status.textContent=e.message}finally{if(alive())controls.forEach(x=>x.disabled=false)}};
  await refresh();
  }

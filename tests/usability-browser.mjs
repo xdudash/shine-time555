@@ -867,6 +867,26 @@ try {
   await page.close();
   console.log('PASS account requests: queue, required reason to reject, optional note to approve, decided history');
  }
+ // Big lists: 1500 rows render 100 at a time, "Show more" adds the next 100, search covers all rows.
+ {
+  const {page,errors}=await openApp({width:1280,height:900});
+  await page.evaluate(()=>{
+   document.body.insertAdjacentHTML('afterbegin','<input id="big-search"><table><tbody id="big-rows"></tbody></table>');
+   const rows=Array.from({length:1500},(_,i)=>({id:i+1,name:`Flat ${i+1}`,zone:i===1234?'Petržalka':'Ružinov'}));
+   pagedTable('#big-rows',rows,r=>`<tr><td>${r.name}</td><td>${r.zone}</td></tr>`,{searchInput:'#big-search',columns:2,empty:'None'});
+  });
+  assert.equal(await page.locator('#big-rows tr:not(.show-more-row)').count(),100);
+  await page.locator('#big-rows .show-more-row button').click();
+  assert.equal(await page.locator('#big-rows tr:not(.show-more-row)').count(),200);
+  await page.locator('#big-search').fill('petržalka');
+  await page.waitForFunction(()=>document.querySelectorAll('#big-rows tr:not(.show-more-row)').length===1);
+  assert.match(await page.locator('#big-rows').innerText(),/Flat 1235/);
+  await page.locator('#big-search').fill('no such flat');
+  await page.waitForFunction(()=>/Nothing found/.test(document.querySelector('#big-rows').innerText));
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('PASS big lists: paged rendering, show more, search across all rows');
+ }
  // A tapped action answers at once: spinner on the button, a top bar, no double submit, then it clears.
  {
   const {page,errors}=await openApp({width:390,height:844});
